@@ -227,6 +227,68 @@ If you reach for one command often, pin it with `/impeccable pin audit` to get `
 
 **Note:** Codex uses skills here, not `/prompts:` commands. Open `/skills` or type `$impeccable`. Repo-local installs live in `.agents/skills/`; user-wide installs live in `~/.agents/skills/`. GitHub Copilot uses `.github/skills/`. Restart the tool if a newly installed skill does not appear.
 
+## Design hook
+
+On Claude Code, Codex, and Cursor, Impeccable installs hooks that wrap the design detector around your edits.
+
+**`PostToolUse`** (Claude Code and Codex) fires after direct file edits on UI files. Claude Code sends `tool_input.file_path` on Edit/Write/MultiEdit; Codex `apply_patch` sends the patch in `tool_input.command` (the hook parses `*** Update File:` / `*** Add File:` lines). When you edit a component (`.tsx`, `.jsx`, etc.), the hook also scans static CSS it imports and co-located stylesheets (`styles.css`, `*.module.css`, same basename). Restricted to UI extensions: `.tsx`, `.jsx`, `.html`, `.vue`, `.svelte`, `.astro`, `.css`, `.scss`, `.sass`, `.less`, `.ts`, `.js`. Tool calls with no resolvable path (Bash, `mcp__node_repl__*`, browser tools) are a silent skip.
+
+**Cursor** uses a different surface because Cursor 3.5.x drops `postToolUse` `additional_context` before it reaches the model. Instead: **`afterFileEdit`** runs detection on each agent file edit and queues fresh/pending findings; **`stop`** drains that queue at end of turn and auto-submits one corrective `followup_message` (`loop_limit: 1`, so at most one nudge per turn). **`sessionStart`** still injects the static greeting via `additional_context` (that channel works).
+
+Every fire that actually scans something emits a developer-role system reminder so the hook stays a conversational presence the model can act on. Three emission states map to three message shapes:
+
+- **Fresh findings**: the imperative `Required design corrections in ...` template, with the directive footer asking the model to fix and acknowledge before finalizing.
+- **Pending findings**: the file still has issues we already told the model about in this session but it hasn't fixed yet. Short re-nudge listing the unresolved rules: `Still has N issue(s) flagged earlier this session (side-tab:3, ...). Address them before finalizing.`
+- **Truly clean**: detector returned zero. Short positive ack: `No anti-patterns. Keep typography hierarchy, spacing rhythm, and color contrast intentional on the next change.`
+
+Never blocks an edit. Never silent on a successful scan, with one exception: detector crashes stay silent because we don't know the truth. To restore the old silent-on-clean behavior set `IMPECCABLE_HOOK_QUIET=1` in your shell; findings emissions still fire under QUIET, only the pending and clean acks are suppressed.
+
+**`SessionStart`** is the orientation hook. It fires on session startup and resume (not on compact/clear), gated to projects that look like UI code (a known UI dep in `package.json` or a top-level `index.html`) and throttled to once every 30 days per project. It emits a single-line system reminder telling the model the hook is active and how to disable it. Skipped silently everywhere else.
+
+### Installing on Cursor
+
+The skills CLI installs the skill tree only. Hooks are a separate file. After `npx skills add pbakaus/impeccable`, copy the full Cursor harness (skill scripts **and** hooks manifest):
+
+```bash
+# from impeccable repo after bun run build, or from the downloaded ZIP
+cp -r dist/cursor/.cursor your-project/
+```
+
+That lands `.cursor/hooks.json` plus `.cursor/skills/impeccable/scripts/` (including `hook*.mjs` and the bundled `detector/`). The manifest wires `afterFileEdit` (recorder), `stop` (one-shot followup), and `sessionStart` (greeting).
+
+Cursor watches `.cursor/hooks.json` and reloads on save; restart the IDE if hooks do not appear. Open **Settings → Hooks** (or the Hooks output channel) to confirm `afterFileEdit`, `stop`, and `sessionStart` are enabled. When the hook finds issues, Cursor auto-submits a follow-up user message at end of turn telling the agent to fix them. The hook runs on macOS, Linux, and Windows.
+
+**Common miss:** `.agents/hooks/hooks.json` is the Codex/Claude plugin format. Cursor ignores it. You need `.cursor/hooks.json` at the project root.
+
+### Installing on Claude Code
+
+`npx skills add impeccable` installs the plugin and both hooks at once. They are on by default.
+
+### Installing on Codex
+
+Codex discovers hooks from registered plugins, not from project-local files, so it needs three commands the first time:
+
+```bash
+codex plugin marketplace add https://github.com/pbakaus/impeccable
+codex plugin add impeccable@impeccable
+# then inside an interactive Codex session:
+/hooks   # approve PostToolUse and SessionStart for Plugin · impeccable
+```
+
+You can also do the last step via Settings → Hooks and flip the toggles next to `Plugin · impeccable`. Codex tracks trust per `{plugin}@{marketplace}` identity in `~/.codex/config.toml`, so you re-approve from `/hooks` when the plugin updates. The `hooks` and `plugin_hooks` feature flags are stable and on by default in current Codex builds. Codex hooks are disabled on Windows; the skill and commands still work there. The Claude Code hook runs on macOS, Linux, and Windows.
+
+**Disable per project**: run `/impeccable hooks off`. Re-enable with `/impeccable hooks on`. Inspect with `/impeccable hooks status`. The toggle persists in `.impeccable/hook.json`, so check it in if a teammate set it.
+
+**Disable globally**: set `IMPECCABLE_HOOK_DISABLED=1` in your shell. For CI, this is the cleanest path.
+
+**Lower the chat noise without disabling**: set `IMPECCABLE_HOOK_QUIET=1` to suppress the pending and clean acks. Findings emissions still fire (they're the real signal). Use this if the conversational nudges feel like context bloat for your workflow.
+
+**Tune the hook**: `.impeccable/hook.json` supports `ignoreRules` (skip specific findings), `ignoreFiles` (project-relative globs), `minSeverity`, and `limits.maxFindings` / `limits.maxChars`. Inline suppression uses language-aware comments: `// impeccable: ignore <rule>` for JS/TS, `<!-- impeccable: ignore <rule> -->` for HTML/Vue/Svelte/Astro, `{/* impeccable: ignore <rule> */}` for JSX/TSX, `/* impeccable: ignore <rule> */` for CSS. `*` matches every rule. The directive applies to the next non-blank line. Same convention as ESLint, Stylelint, and Biome.
+
+**Debug**: set `IMPECCABLE_HOOK_LOG=$HOME/.impeccable/hook.ndjson` to get one NDJSON line per fire (event, file, findings count, durationMs, skip reason). Off by default.
+
+The hook covers roughly the slop half of the detector ruleset: anything the regex engine catches without needing a rendered DOM. Layout and a11y rules require running the full audit. `/impeccable audit` is the deeper review; the hook is the always-on first line of defense.
+
 ## CLI
 
 Impeccable includes a standalone CLI for detecting anti-patterns without an AI harness:

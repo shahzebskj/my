@@ -10,6 +10,7 @@ import {
   stripRuleMarkers,
 } from '../utils.js';
 import { SKILL_CATEGORIES, CATEGORY_ORDER } from '../sub-pages-data.js';
+import { hooksJsonFor } from './hooks.js';
 
 /**
  * Map from frontmatter field name to extraction spec.
@@ -300,10 +301,27 @@ export function createTransformer(config) {
       }
     }
 
+    // Emit hooks/hooks.json next to the skills tree when the provider opts in.
+    // Claude Code auto-discovers this file from the plugin root and Codex
+    // auto-discovers it from the plugin (or `.agents/`) root. Listing it in
+    // any `plugin.json` would trigger a "duplicate hooks file" error.
+    let hooksEmitted = false;
+    if (config.emitHooks) {
+      const manifest = hooksJsonFor(config.emitHooks);
+      if (manifest) {
+        const hooksRel = config.hooksManifestRel || path.join('hooks', 'hooks.json');
+        writeFile(path.join(providerDir, configDir, hooksRel), JSON.stringify(manifest, null, 2) + '\n');
+        hooksEmitted = true;
+      }
+    }
+
     const skillWord = skills.length === 1 ? 'skill' : 'skills';
     const refInfo = refCount > 0 ? ` (${refCount} reference files)` : '';
     const scriptInfo = scriptCount > 0 ? ` (${scriptCount} script files)` : '';
     const agentInfo = agentCount > 0 ? ` (${agentCount} agent files)` : '';
-    console.log(`✓ ${displayName}: ${skills.length} ${skillWord}${refInfo}${scriptInfo}${agentInfo}`);
+    const hooksInfo = hooksEmitted
+      ? ` (${config.hooksManifestRel || path.join('hooks', 'hooks.json')})`
+      : '';
+    console.log(`✓ ${displayName}: ${skills.length} ${skillWord}${refInfo}${scriptInfo}${agentInfo}${hooksInfo}`);
   };
 }

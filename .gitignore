@@ -48,6 +48,8 @@ Thumbs.db
 .impeccable/live/manual-edit-evidence/
 .impeccable/live/pending-manual-edits.json
 .impeccable/history/
+.impeccable/hook.cache.json
+.impeccable/hook.pending.json
 # Per-run critique snapshots are local artifacts. ignore.md (also under
 # this dir) carries deferrals the user may want to share, so it's
 # explicitly re-included below.

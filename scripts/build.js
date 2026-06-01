@@ -20,6 +20,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { readSourceFiles, readPatterns, stashPerProjectArtifacts, restorePerProjectArtifacts } from './lib/utils.js';
 import { createTransformer, PROVIDERS } from './lib/transformers/index.js';
+import { buildCodexPluginManifest } from './lib/transformers/hooks.js';
 import { createAllZips } from './lib/zip.js';
 import { ANTIPATTERNS } from '../cli/engine/registry/antipatterns.mjs';
 // Sub-page generation is now handled by Astro content collections.
@@ -738,6 +739,20 @@ async function build() {
     }
   }
 
+  // Sync per-provider hook manifests to the project root (skipping the
+  // `.codex/` legacy bundle for the same reason skills are skipped above).
+  // Claude/Codex: `.claude/hooks/hooks.json`, `.agents/hooks/hooks.json`.
+  // Cursor: `.cursor/hooks.json` (flat file, not a hooks/ subdirectory).
+  for (const { provider, configDir, emitHooks, hooksManifestRel } of Object.values(PROVIDERS)) {
+    if (!emitHooks || configDir === '.codex') continue;
+    const hooksRel = hooksManifestRel || path.join('hooks', 'hooks.json');
+    const hooksSrc = path.join(DIST_DIR, provider, configDir, hooksRel);
+    const hooksDest = path.join(ROOT_DIR, configDir, hooksRel);
+    if (!fs.existsSync(hooksSrc)) continue;
+    fs.mkdirSync(path.dirname(hooksDest), { recursive: true });
+    fs.copyFileSync(hooksSrc, hooksDest);
+  }
+
   // Remove deprecated skill stubs from local harness dirs. They exist
   // in dist/ so the cleanup script can redirect users, but they should
   // not clutter the repo's own skill directories.
@@ -766,11 +781,15 @@ async function build() {
   // reads them directly from the GitHub repo at install time.
   const pluginRoot = path.join(ROOT_DIR, 'plugin');
   const pluginManifestDir = path.join(pluginRoot, '.claude-plugin');
+  const pluginCodexManifestDir = path.join(pluginRoot, '.codex-plugin');
   const pluginSkillsDir = path.join(pluginRoot, 'skills');
   const pluginAgentsDir = path.join(pluginRoot, 'agents');
+  const pluginHooksDir = path.join(pluginRoot, 'hooks');
   if (fs.existsSync(pluginManifestDir)) fs.rmSync(pluginManifestDir, { recursive: true });
+  if (fs.existsSync(pluginCodexManifestDir)) fs.rmSync(pluginCodexManifestDir, { recursive: true });
   if (fs.existsSync(pluginSkillsDir)) fs.rmSync(pluginSkillsDir, { recursive: true });
   if (fs.existsSync(pluginAgentsDir)) fs.rmSync(pluginAgentsDir, { recursive: true });
+  if (fs.existsSync(pluginHooksDir)) fs.rmSync(pluginHooksDir, { recursive: true });
 
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, '.claude-plugin/plugin.json'), 'utf-8'));
   const claudeAgentsSrc = path.join(DIST_DIR, 'claude-code', '.claude', 'agents');
@@ -806,7 +825,26 @@ async function build() {
     copyDirSync(claudeAgentsSrc, pluginAgentsDir);
   }
 
+  // Claude Code marketplace plugin: bundle the hook manifest so it is auto-
+  // discovered from the plugin root. Do NOT also list it under `hooks` in
+  // plugin.json or Claude Code throws `Duplicate hooks file detected`.
+  const claudeHooksSrc = path.join(DIST_DIR, 'claude-code', '.claude', 'hooks');
+  if (fs.existsSync(claudeHooksSrc)) copyDirSync(claudeHooksSrc, pluginHooksDir);
+
   console.log('📦 Built Claude Code plugin subtree at ./plugin/');
+
+  // Make the same ./plugin/ subtree installable by Codex too. The legacy
+  // marketplace already points at "./plugin"; Codex requires a manifest inside
+  // that plugin root and auto-discovers the existing hooks/hooks.json there.
+  if (Object.values(PROVIDERS).some(p => p.emitCodexPlugin)) {
+    fs.mkdirSync(pluginCodexManifestDir, { recursive: true });
+    const codexManifest = buildCodexPluginManifest(rootManifest);
+    fs.writeFileSync(
+      path.join(pluginCodexManifestDir, 'plugin.json'),
+      JSON.stringify(codexManifest, null, 2) + '\n',
+    );
+    console.log('📦 Wrote Codex plugin manifest at ./plugin/.codex-plugin/plugin.json');
+  }
 
   // Generate authoritative counts and validate references
   const countErrors = generateCounts(ROOT_DIR, skills, buildDir);
