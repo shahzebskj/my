@@ -17,6 +17,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isGeneratedFile } from './is-generated.mjs';
 import { readBuffer as readManualEditsBuffer, writeBuffer as writeManualEditsBuffer } from './live-manual-edits-buffer.mjs';
+import {
+  applyDeferredSvelteComponentAccepts,
+  findSvelteComponentManifest,
+  inlineSvelteComponentAccept,
+  removeSvelteComponentSession,
+} from './live-svelte-component.mjs';
 
 const EXTENSIONS = ['.html', '.jsx', '.tsx', '.vue', '.svelte', '.astro'];
 
@@ -41,6 +47,9 @@ Required:
 
 Options:
   --page-url URL     Current browser page URL; scopes staged copy-edit cleanup
+  --defer-source-write
+                     Deprecated compatibility flag. Svelte component accepts
+                     now write the real source immediately.
 
 Output (JSON):
   { handled, file, carbonize }`);
@@ -64,18 +73,67 @@ Output (JSON):
 
   // Find the file containing this session's markers
   const found = findSessionFile(id, process.cwd());
-  if (!found) {
+  const svelteComponentManifest = found ? null : findSvelteComponentManifest(id, process.cwd());
+
+  if (!found && !svelteComponentManifest) {
     console.log(JSON.stringify({ handled: false, error: 'Session markers not found for id: ' + id }));
     process.exit(0);
   }
 
+  if (svelteComponentManifest) {
+    if (isDiscard) {
+      removeSvelteComponentSession(id, process.cwd());
+      console.log(JSON.stringify({
+        handled: true,
+        file: svelteComponentManifest.sourceFile,
+        carbonize: false,
+        previewMode: 'svelte-component',
+        componentDir: svelteComponentManifest.componentDir,
+      }));
+      return;
+    }
+
+    let result;
+    try {
+      result = inlineSvelteComponentAccept(
+        svelteComponentManifest,
+        variantNum,
+        paramValues,
+        process.cwd(),
+      );
+    } catch (err) {
+      result = {
+        handled: false,
+        error: err.message,
+        file: svelteComponentManifest.sourceFile,
+        sourceFile: svelteComponentManifest.sourceFile,
+        previewMode: 'svelte-component',
+        componentDir: svelteComponentManifest.componentDir,
+      };
+    }
+    if (result.carbonize) {
+      result.todo = 'REQUIRED before next poll: carbonize cleanup in ' + result.file + '. See reference/live.md "Required after accept".';
+    }
+    console.log(JSON.stringify({ handled: result.handled !== false, ...result }));
+    return;
+  }
+
   const { file: targetFile, content, lines } = found;
   const relFile = path.relative(process.cwd(), targetFile);
+  const previewBlock = findMarkerBlock(id, lines);
+  const sourceShadowPreview = previewBlock
+    ? readSourceShadowPreviewMeta(content, id)
+    : null;
 
-  // Bail if the session lives in a generated file. The agent manually wrote
-  // the wrapper there for preview, and is responsible for writing the
-  // accepted variant to true source (or cleaning up on discard). See
-  // "Handle fallback" in live.md.
+  if (sourceShadowPreview) {
+    console.log(JSON.stringify({
+      handled: false,
+      error: 'source_shadow_preview_deprecated',
+      hint: 'Svelte live mode now uses svelte-component injection. Re-wrap the element and regenerate variants.',
+    }));
+    process.exit(0);
+  }
+
   if (isGeneratedFile(targetFile, { cwd: process.cwd() })) {
     console.log(JSON.stringify({
       handled: false,
@@ -207,6 +265,62 @@ function handleDiscard(id, lines, targetFile) {
 // Accept
 // ---------------------------------------------------------------------------
 
+/**
+ * Build carbonize stitch-in lines. JSX targets occupy a single child slot
+ * (ternary branch, return value, etc.) — the same constraint as live-wrap.
+ * When isJsx, tuck markers + <style> + variant wrapper inside one outer
+ * <div data-impeccable-carbonize> so the slot keeps a single root node.
+ */
+function buildCarbonizeReplacement({
+  indent,
+  commentSyntax,
+  isJsx,
+  id,
+  variantNum,
+  cssContent,
+  paramValues,
+  restored,
+}) {
+  const lines = [];
+  if (!cssContent) {
+    lines.push(...restored);
+    return lines;
+  }
+
+  const variantStyleAttr = isJsx
+    ? "style={{ display: 'contents' }}"
+    : 'style="display: contents"';
+
+  const pushCarbonizeBody = (bodyIndent) => {
+    lines.push(bodyIndent + commentSyntax.open + ' impeccable-carbonize-start ' + id + ' ' + commentSyntax.close);
+    lines.push(bodyIndent + '<style data-impeccable-css="' + id + '">' + (isJsx ? '{`' : ''));
+    for (const cssLine of cssContent) {
+      lines.push(bodyIndent + cssLine.trimStart());
+    }
+    lines.push(bodyIndent + (isJsx ? '`}</style>' : '</style>'));
+    if (paramValues && Object.keys(paramValues).length > 0) {
+      lines.push(
+        bodyIndent + commentSyntax.open + ' impeccable-param-values ' + id + ': ' + JSON.stringify(paramValues) + ' ' + commentSyntax.close,
+      );
+    }
+    lines.push(bodyIndent + commentSyntax.open + ' impeccable-carbonize-end ' + id + ' ' + commentSyntax.close);
+    lines.push(bodyIndent + '<div data-impeccable-variant="' + variantNum + '" ' + variantStyleAttr + '>');
+    lines.push(...restored);
+    lines.push(bodyIndent + '</div>');
+  };
+
+  if (isJsx) {
+    const wrapperStyle = 'style={{ display: "contents" }}';
+    lines.push(indent + '<div data-impeccable-carbonize="' + id + '" ' + wrapperStyle + '>');
+    pushCarbonizeBody(indent + '  ');
+    lines.push(indent + '</div>');
+  } else {
+    pushCarbonizeBody(indent);
+  }
+
+  return lines;
+}
+
 function handleAccept(id, variantNum, lines, targetFile, paramValues) {
   const block = findMarkerBlock(id, lines);
   if (!block) return { handled: false, error: 'Markers not found' };
@@ -235,45 +349,17 @@ function handleAccept(id, variantNum, lines, targetFile, paramValues) {
   const hasHelperAttrs = variantText.includes('data-impeccable-variant');
   const needsCarbonize = !!(cssContent || hasHelperAttrs);
 
-  // Build the replacement
   const restored = deindentContent(variantContent, indent);
-  const replacement = [];
-
-  if (cssContent) {
-    replacement.push(indent + commentSyntax.open + ' impeccable-carbonize-start ' + id + ' ' + commentSyntax.close);
-    // JSX targets need the CSS body wrapped in a template literal so that the
-    // `{` and `}` in CSS rules don't get parsed as JSX expressions.
-    replacement.push(indent + '<style data-impeccable-css="' + id + '">' + (isJsx ? '{`' : ''));
-    // Re-indent CSS content to match
-    for (const cssLine of cssContent) {
-      replacement.push(indent + cssLine.trimStart());
-    }
-    replacement.push(indent + (isJsx ? '`}</style>' : '</style>'));
-    if (paramValues && Object.keys(paramValues).length > 0) {
-      // Preserve the user's knob positions for the carbonize-cleanup agent
-      // to bake into the final CSS when it collapses scoped rules.
-      replacement.push(indent + commentSyntax.open + ' impeccable-param-values ' + id + ': ' + JSON.stringify(paramValues) + ' ' + commentSyntax.close);
-    }
-    replacement.push(indent + commentSyntax.open + ' impeccable-carbonize-end ' + id + ' ' + commentSyntax.close);
-  }
-
-  // Keep the `@scope ([data-impeccable-variant="N"])` selectors in the
-  // carbonize CSS block working visually by re-wrapping the accepted content
-  // in a data-impeccable-variant="N" div with `display: contents` (so layout
-  // isn't affected). The carbonize agent strips this attribute + wrapper when
-  // it moves the CSS to a proper stylesheet.
-  //
-  // Style attribute syntax has to follow the host file's flavor — JSX files
-  // need the object form, otherwise React 19 throws "Failed to set indexed
-  // property [0] on CSSStyleDeclaration" while parsing the string char-by-char.
-  if (cssContent) {
-    const styleAttr = isJsx ? "style={{ display: 'contents' }}" : 'style="display: contents"';
-    replacement.push(indent + '<div data-impeccable-variant="' + variantNum + '" ' + styleAttr + '>');
-    replacement.push(...restored);
-    replacement.push(indent + '</div>');
-  } else {
-    replacement.push(...restored);
-  }
+  const replacement = buildCarbonizeReplacement({
+    indent,
+    commentSyntax,
+    isJsx,
+    id,
+    variantNum,
+    cssContent,
+    paramValues,
+    restored,
+  });
 
   const newLines = [
     ...lines.slice(0, replaceRange.start),
@@ -283,6 +369,260 @@ function handleAccept(id, variantNum, lines, targetFile, paramValues) {
   fs.writeFileSync(targetFile, newLines.join('\n'), 'utf-8');
 
   return { carbonize: needsCarbonize, acceptedOriginalText: originalContent.join('\n') };
+}
+
+// ---------------------------------------------------------------------------
+// Source-shadow previews
+// ---------------------------------------------------------------------------
+
+function handleSourceShadowDiscard(id, previewFile, meta) {
+  markSourceShadowPreviewHandled(previewFile, id, meta);
+  return {
+    previewMode: 'source-shadow',
+    previewFile: path.relative(process.cwd(), previewFile).split(path.sep).join('/'),
+    sourceFile: meta.sourceFile,
+  };
+}
+
+function handleSourceShadowAccept(id, variantNum, previewLines, previewFile, meta, paramValues, opts = {}) {
+  const block = findMarkerBlock(id, previewLines);
+  if (!block) return { handled: false, error: 'Markers not found' };
+
+  const sourceFile = resolveSourceShadowFile(meta.sourceFile);
+  const sourceContent = fs.readFileSync(sourceFile, 'utf-8');
+  const sourceLines = sourceContent.split('\n');
+  const start = Number(meta.sourceStartLine) - 1;
+  const end = Number(meta.sourceEndLine) - 1;
+  if (
+    !Number.isInteger(start)
+    || !Number.isInteger(end)
+    || start < 0
+    || end < start
+    || end >= sourceLines.length
+  ) {
+    return {
+      handled: false,
+      error: 'Invalid source-shadow line range for ' + meta.sourceFile,
+    };
+  }
+
+  const commentSyntax = detectCommentSyntax(sourceFile);
+  const isJsx = commentSyntax.open === '{/*';
+  const indent = sourceLines[start].match(/^(\s*)/)?.[1] || '';
+  const variantContent = extractVariant(previewLines, block, variantNum);
+  if (!variantContent) return { handled: false, error: 'Variant ' + variantNum + ' not found' };
+  const originalContent = extractOriginal(previewLines, block);
+  const cssContent = extractCss(previewLines, block, id);
+  const variantText = variantContent.join('\n');
+  const hasHelperAttrs = variantText.includes('data-impeccable-variant');
+  const needsCarbonize = !!(cssContent || hasHelperAttrs);
+
+  const restored = deindentContent(variantContent, indent);
+
+  if (sourceFile.endsWith('.svelte')) {
+    let newLines = [
+      ...sourceLines.slice(0, start),
+      ...restored,
+      ...sourceLines.slice(end + 1),
+    ];
+    const svelteCss = extractAcceptedScopedCss(cssContent, variantNum);
+    if (svelteCss && svelteCss.length > 0) {
+      newLines = appendCssToSvelteStyle(newLines, svelteCss);
+    }
+    fs.writeFileSync(sourceFile, newLines.join('\n'), 'utf-8');
+    markSourceShadowPreviewHandled(previewFile, id, meta);
+
+    const sourceRel = path.relative(process.cwd(), sourceFile).split(path.sep).join('/');
+    return {
+      file: sourceRel,
+      sourceFile: sourceRel,
+      previewMode: 'source-shadow',
+      previewFile: path.relative(process.cwd(), previewFile).split(path.sep).join('/'),
+      carbonize: false,
+      acceptedOriginalText: originalContent.join('\n'),
+    };
+  }
+
+  const replacement = buildCarbonizeReplacement({
+    indent,
+    commentSyntax,
+    isJsx,
+    id,
+    variantNum,
+    cssContent,
+    paramValues,
+    restored,
+  });
+
+  const newLines = [
+    ...sourceLines.slice(0, start),
+    ...replacement,
+    ...sourceLines.slice(end + 1),
+  ];
+  fs.writeFileSync(sourceFile, newLines.join('\n'), 'utf-8');
+  markSourceShadowPreviewHandled(previewFile, id, meta);
+
+  const sourceRel = path.relative(process.cwd(), sourceFile).split(path.sep).join('/');
+  return {
+    file: sourceRel,
+    sourceFile: sourceRel,
+    previewMode: 'source-shadow',
+    previewFile: path.relative(process.cwd(), previewFile).split(path.sep).join('/'),
+    carbonize: needsCarbonize,
+    acceptedOriginalText: originalContent.join('\n'),
+  };
+}
+
+function extractAcceptedScopedCss(cssContent, variantNum) {
+  if (!cssContent || cssContent.length === 0) return null;
+  const css = Array.isArray(cssContent) ? cssContent.join('\n') : String(cssContent);
+  const scoped = extractScopeBlockForVariant(css, variantNum);
+  const body = scoped || css;
+  const lines = body
+    .split('\n')
+    .map((line) => line.replace(/:scope\s*>\s*/g, '').replace(/:scope\s+/g, '').replace(/:scope/g, '').trimEnd());
+  while (lines.length > 0 && lines[0].trim() === '') lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+  return lines.length > 0 ? lines : null;
+}
+
+function extractScopeBlockForVariant(css, variantNum) {
+  const needle = 'data-impeccable-variant="' + variantNum + '"';
+  let cursor = 0;
+  while (cursor < css.length) {
+    const scopeIdx = css.indexOf('@scope', cursor);
+    if (scopeIdx === -1) return null;
+    const openIdx = css.indexOf('{', scopeIdx);
+    if (openIdx === -1) return null;
+    const header = css.slice(scopeIdx, openIdx);
+    let depth = 1;
+    let i = openIdx + 1;
+    for (; i < css.length; i++) {
+      if (css[i] === '{') depth++;
+      else if (css[i] === '}') {
+        depth--;
+        if (depth === 0) break;
+      }
+    }
+    if (depth !== 0) return null;
+    if (header.includes(needle) || header.includes("data-impeccable-variant='" + variantNum + "'")) {
+      return css.slice(openIdx + 1, i);
+    }
+    cursor = i + 1;
+  }
+  return null;
+}
+
+function appendCssToSvelteStyle(lines, cssLines) {
+  const closeIdx = findLastStyleCloseLine(lines);
+  const prepared = ['', ...cssLines.map((line) => line.trim() === '' ? '' : '  ' + line.trimStart())];
+  if (closeIdx === -1) {
+    return [...lines, '', '<style>', ...prepared.slice(1), '</style>'];
+  }
+  return [
+    ...lines.slice(0, closeIdx),
+    ...prepared,
+    ...lines.slice(closeIdx),
+  ];
+}
+
+function findLastStyleCloseLine(lines) {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/<\/style\s*>/.test(lines[i])) return i;
+  }
+  return -1;
+}
+
+function deferredSourceShadowAcceptsPath(cwd = process.cwd()) {
+  return path.join(cwd, '.impeccable', 'live', 'deferred-source-shadow-accepts.json');
+}
+
+function readDeferredSourceShadowAccepts(cwd = process.cwd()) {
+  const file = deferredSourceShadowAcceptsPath(cwd);
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf-8'));
+  } catch {
+    return { accepts: [] };
+  }
+}
+
+function writeDeferredSourceShadowAccept(entry, cwd = process.cwd()) {
+  const file = deferredSourceShadowAcceptsPath(cwd);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const data = readDeferredSourceShadowAccepts(cwd);
+  data.accepts = (data.accepts || []).filter((item) => item.id !== entry.id);
+  data.accepts.push({ ...entry, createdAt: new Date().toISOString() });
+  fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+}
+
+export function applyDeferredSourceShadowAccepts(cwd = process.cwd()) {
+  return applyDeferredSvelteComponentAccepts(cwd);
+}
+
+function readSourceShadowPreviewMeta(content, id) {
+  const escaped = escapeRegExp(id);
+  const wrapperRe = new RegExp('<[^>]+data-impeccable-variants=(["\'])' + escaped + '\\1[^>]*>');
+  const match = String(content || '').match(wrapperRe);
+  if (!match) return null;
+  const tag = match[0];
+  if (readHtmlAttr(tag, 'data-impeccable-preview') !== 'source-shadow') return null;
+  const sourceFile = readHtmlAttr(tag, 'data-impeccable-source-file');
+  const sourceStartLine = Number(readHtmlAttr(tag, 'data-impeccable-source-start'));
+  const sourceEndLine = Number(readHtmlAttr(tag, 'data-impeccable-source-end'));
+  if (!sourceFile || !Number.isFinite(sourceStartLine) || !Number.isFinite(sourceEndLine)) return null;
+  return { sourceFile, sourceStartLine, sourceEndLine };
+}
+
+function readHtmlAttr(tag, name) {
+  const match = String(tag || '').match(new RegExp('\\s' + escapeRegExp(name) + '\\s*=\\s*(["\'])(.*?)\\1'));
+  if (!match) return null;
+  return decodeHtmlAttr(match[2]);
+}
+
+function decodeHtmlAttr(value) {
+  return String(value || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function resolveSourceShadowFile(sourceFile) {
+  if (!sourceFile || path.isAbsolute(sourceFile)) {
+    throw new Error('Invalid source-shadow source file');
+  }
+  const cwd = path.resolve(process.cwd());
+  const full = path.resolve(cwd, sourceFile);
+  const rel = path.relative(cwd, full);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Source-shadow source file escapes project root');
+  }
+  if (!fs.existsSync(full)) {
+    throw new Error('Source-shadow source file not found: ' + sourceFile);
+  }
+  return full;
+}
+
+function markSourceShadowPreviewHandled(previewFile, id, meta = {}) {
+  const sourceAttrs = meta.sourceFile
+    ? ' data-impeccable-preview="source-shadow"'
+      + ' data-impeccable-source-file="' + escapeHtmlAttr(meta.sourceFile) + '"'
+      + ' data-impeccable-source-start="' + escapeHtmlAttr(meta.sourceStartLine || '') + '"'
+      + ' data-impeccable-source-end="' + escapeHtmlAttr(meta.sourceEndLine || '') + '"'
+    : '';
+  fs.writeFileSync(
+    previewFile,
+    '<!-- impeccable source-shadow preview handled ' + id + sourceAttrs + ' -->\n',
+    'utf-8',
+  );
+}
+
+function escapeHtmlAttr(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 // ---------------------------------------------------------------------------
@@ -686,4 +1026,4 @@ if (_running?.endsWith('live-accept.mjs') || _running?.endsWith('live-accept.mjs
   acceptCli();
 }
 
-export { findMarkerBlock, extractOriginal, extractVariant, extractCss, deindentContent, detectCommentSyntax, scrubManualEditsAgainstFile, scrubManualEditsAgainstOriginalBlock };
+export { findMarkerBlock, extractOriginal, extractVariant, extractCss, deindentContent, detectCommentSyntax, scrubManualEditsAgainstFile, scrubManualEditsAgainstOriginalBlock, applyDeferredSvelteComponentAccepts };
